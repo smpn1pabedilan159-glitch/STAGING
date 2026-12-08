@@ -1,0 +1,1632 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTokenCode(tok) {
+      return tok is string && tok.size() >= 3 && tok.size() <= 32 && tok.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() >= 3;
+    }
+
+    function authEmailLower() {
+      return (isSignedIn() && 'email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function primarySettingsPath() {
+      return /databases/$(database)/documents/systemSettings/primary;
+    }
+
+    function matchesPrimarySettings(data) {
+      return data.primaryAdminEmail == authEmailLower() &&
+        data.updatedByUid == request.auth.uid;
+    }
+
+    // Single primary administrator verification: binds verified email AND verified Firebase UID via systemSettings/primary, otherwise initial bootstrap email.
+    function isPrimaryAdmin() {
+      return isVerifiedUser() && (
+        exists(primarySettingsPath())
+          ? matchesPrimarySettings(get(primarySettingsPath()).data)
+          : authEmailLower() == 'smpn1pabedilan.159@gmail.com'
+      );
+    }
+
+    function emailAllowlistId() {
+      return authEmailLower().replace('[^a-z0-9_-]', '_');
+    }
+
+    function allowlistAccountPath() {
+      return /databases/$(database)/documents/allowedAccounts/$(emailAllowlistId());
+    }
+
+    function isAllowlistedAccountActive(data) {
+      return data.isActive == true;
+    }
+
+    function isTeacherAccountRole(data) {
+      return data.isActive == true && data.role in ['Guru Mapel', 'Admin Sekolah'];
+    }
+
+    function isAllowlistedNonPrimary() {
+      return isVerifiedUser() &&
+        exists(allowlistAccountPath()) &&
+        isAllowlistedAccountActive(get(allowlistAccountPath()).data);
+    }
+
+    function isTeacherOrAdminNonPrimary() {
+      return isVerifiedUser() &&
+        exists(allowlistAccountPath()) &&
+        isTeacherAccountRole(get(allowlistAccountPath()).data);
+    }
+
+    function isAllowlisted() {
+      return isPrimaryAdmin() || isAllowlistedNonPrimary();
+    }
+
+    // Tiered role check (used only in get/create/update/delete, NEVER inside allow list)
+    function isTeacherOrAdmin() {
+      return isPrimaryAdmin() || isTeacherOrAdminNonPrimary();
+    }
+
+    // Shared-scope helper without get()/exists() so both get and list queries remain secure and performant
+    function isValidSharedEmailList(val) {
+      return val is list &&
+        val.size() <= 100 &&
+        (val.size() == 0 || (val[0] is string && val[0].size() <= 160));
+    }
+
+    function isSharedWithUser(data) {
+      return isVerifiedUser() && (
+        data.ownerId == request.auth.uid ||
+        ('primaryAdminEmail' in data && data.primaryAdminEmail == authEmailLower()) ||
+        ('sharedEmails' in data && data.sharedEmails is list && authEmailLower() in data.sharedEmails)
+      );
+    }
+
+    // Static-query-analyzer compatible variant for `allow list`: avoids `'field' in data` and `is list` wrappers
+    // so Firestore matches `where('sharedEmails', 'array-contains', email)` and `where('primaryAdminEmail', '==', email)` queries.
+    function isSharedWithUserForList(data) {
+      return isVerifiedUser() && (
+        data.ownerId == request.auth.uid ||
+        data.primaryAdminEmail == authEmailLower() ||
+        authEmailLower() in data.sharedEmails
+      );
+    }
+
+    function isExamOpenForAnswers(examId) {
+      return !exists(/databases/$(database)/documents/exams/$(examId))
+        ? examId == 'CBT_LIVE'
+        : (
+            get(/databases/$(database)/documents/exams/$(examId)).data.isActive == true &&
+            get(/databases/$(database)/documents/exams/$(examId)).data.isExamStarted == true &&
+            get(/databases/$(database)/documents/exams/$(examId)).data.status != 'finished'
+          );
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidSystemSettings(data, settingId) {
+      return data.keys().hasAll([
+          'id', 'primaryAdminEmail', 'allowlistEnabled', 'migrationApproved',
+          'schoolName', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'primaryAdminEmail', 'allowlistEnabled', 'migrationApproved',
+          'bootstrapCompleted', 'bootstrapCompletedAt',
+          'schoolName', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == settingId && isValidId(data.id) &&
+        data.primaryAdminEmail is string && data.primaryAdminEmail.size() >= 3 && data.primaryAdminEmail.size() <= 160 &&
+        data.allowlistEnabled is bool &&
+        data.migrationApproved is bool &&
+        (!('bootstrapCompleted' in data) || data.bootstrapCompleted is bool) &&
+        (!('bootstrapCompletedAt' in data) || data.bootstrapCompletedAt is timestamp) &&
+        data.schoolName is string && data.schoolName.size() <= 160 &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSystemBootstrap(data, docId) {
+      return data.keys().hasAll([
+          'id', 'status', 'primaryAdminEmail', 'adminUid', 'createdAt', 'completedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'status', 'primaryAdminEmail', 'adminUid', 'createdAt', 'completedAt'
+        ]) &&
+        data.id is string && data.id == docId && isValidId(data.id) &&
+        data.status == 'completed' &&
+        data.primaryAdminEmail is string && data.primaryAdminEmail.size() >= 3 && data.primaryAdminEmail.size() <= 160 &&
+        data.adminUid is string && isValidId(data.adminUid) &&
+        data.createdAt is timestamp &&
+        data.completedAt is timestamp;
+    }
+
+    function isValidSystemMigrationTransfer(data, migrationId) {
+      return data.keys().hasAll([
+          'id', 'status', 'fromEmail', 'fromUid', 'targetEmail', 'targetUid', 'initiatedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'status', 'fromEmail', 'fromUid', 'targetEmail', 'targetUid', 'initiatedAt', 'updatedAt', 'completedAt'
+        ]) &&
+        data.id is string && data.id == migrationId && isValidId(data.id) &&
+        data.status in ['pending', 'completed', 'cancelled'] &&
+        data.fromEmail is string && data.fromEmail.size() >= 3 && data.fromEmail.size() <= 160 &&
+        data.fromUid is string && isValidId(data.fromUid) &&
+        data.targetEmail is string && data.targetEmail.size() >= 3 && data.targetEmail.size() <= 160 &&
+        data.targetUid is string && isValidId(data.targetUid) &&
+        data.initiatedAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('completedAt' in data) || data.completedAt is timestamp);
+    }
+
+    function isValidAllowedAccount(data, accountId) {
+      return data.keys().hasAll([
+          'id', 'email', 'displayName', 'role', 'isActive', 'addedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'email', 'displayName', 'role', 'isActive', 'addedByUid', 'primaryAdminEmail', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == accountId && isValidId(data.id) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['Guru Mapel', 'Admin Sekolah', 'Pengawas'] &&
+        data.isActive is bool &&
+        data.addedByUid is string && isValidId(data.addedByUid) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoURL', 'role', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'role', 'isActive', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.photoURL is string && data.photoURL.size() <= 500 &&
+        data.role in ['Guru Mapel', 'Pengawas', 'Admin Sekolah', 'Admin Utama'] &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudentRecord(data, studentId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'nisn', 'kelas', 'ruang', 'sesi', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'name', 'nisn', 'kelas', 'ruang', 'sesi', 'status',
+          'absen', 'email', 'gender', 'accessCode', 'source',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == studentId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.nisn is string && data.nisn.size() >= 1 && data.nisn.size() <= 40 &&
+        data.kelas is string && data.kelas.size() >= 1 && data.kelas.size() <= 50 &&
+        data.ruang is string && data.ruang.size() <= 40 &&
+        data.sesi is string && data.sesi.size() <= 40 &&
+        data.status in ['Aktif', 'Nonaktif'] &&
+        (!('absen' in data) || (data.absen is string && data.absen.size() <= 30)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+        (!('gender' in data) || (data.gender is string && data.gender.size() <= 4 && data.gender in ['', 'L', 'P'])) &&
+        (!('accessCode' in data) || (data.accessCode is string && data.accessCode.size() <= 12)) &&
+        (!('source' in data) || (data.source is string && data.source.size() <= 20 && data.source in ['manual', 'excel'])) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidQuestionItemSummary(q) {
+      return q is map &&
+        q.keys().hasAll(['id', 'number', 'type', 'question', 'correctAnswer', 'points']) &&
+        q.keys().hasOnly(['id', 'number', 'type', 'question', 'correctAnswer', 'points']) &&
+        q.id is string && q.id.size() >= 1 && q.id.size() <= 128 &&
+        q.number is number && q.number >= 1 && q.number <= 500 &&
+        q.type is string && q.type.size() >= 1 && q.type.size() <= 32 &&
+        q.type in ['pilihan_ganda', 'pgk_mcma', 'pgk_kategori', 'isian', 'uraian'] &&
+        q.question is string && q.question.size() <= 2000 &&
+        q.correctAnswer is string && q.correctAnswer.size() <= 1000 &&
+        q.points is number && q.points >= 0 && q.points <= 1000;
+    }
+
+    function isValidQuestionBank(data, bankId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'subject', 'grade', 'topic',
+          'questionCount', 'questions', 'googleFormUrl', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'title', 'subject', 'grade', 'topic',
+          'questionCount', 'questions', 'googleFormUrl',
+          'googleFormEditUrl', 'driveFolderUrl', 'formId', 'batchCode', 'optionCount',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == bankId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 60 &&
+        data.topic is string && data.topic.size() <= 200 &&
+        data.questionCount is number && data.questionCount >= 0 && data.questionCount <= 500 &&
+        data.questions is list && data.questions.size() <= 100 &&
+        (data.questions.size() == 0 || isValidQuestionItemSummary(data.questions[0])) &&
+        data.googleFormUrl is string && data.googleFormUrl.size() <= 500 &&
+        (!('googleFormEditUrl' in data) || (data.googleFormEditUrl is string && data.googleFormEditUrl.size() <= 500)) &&
+        (!('driveFolderUrl' in data) || (data.driveFolderUrl is string && data.driveFolderUrl.size() <= 500)) &&
+        (!('formId' in data) || (data.formId is string && data.formId.size() <= 160)) &&
+        (!('batchCode' in data) || (data.batchCode is string && data.batchCode.size() <= 60)) &&
+        (!('optionCount' in data) || (data.optionCount is number && data.optionCount >= 2 && data.optionCount <= 6)) &&
+        data.status in ['draft', 'published', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidQuestionOptionMap(opt) {
+      return opt is map &&
+        opt.keys().hasAll(['key', 'text']) &&
+        opt.keys().hasOnly(['key', 'text']) &&
+        opt.key is string && opt.key.size() >= 1 && opt.key.size() <= 8 &&
+        opt.text is string && opt.text.size() <= 2000;
+    }
+
+    function isValidQuestionStatementMap(st) {
+      return st is map &&
+        st.keys().hasAll(['id', 'text']) &&
+        st.keys().hasOnly(['id', 'text', 'correctCategory']) &&
+        st.id is string && st.id.size() >= 1 && st.id.size() <= 128 &&
+        st.text is string && st.text.size() <= 1000 &&
+        (!('correctCategory' in st) || (st.correctCategory is string && st.correctCategory.size() <= 100));
+    }
+
+    function isValidPublicQuestionStatementMap(st) {
+      return st is map &&
+        st.keys().hasAll(['id', 'text']) &&
+        st.keys().hasOnly(['id', 'text']) &&
+        st.id is string && st.id.size() >= 1 && st.id.size() <= 128 &&
+        st.text is string && st.text.size() <= 1000;
+    }
+
+    function isValidQuestionBankItem(data, itemId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'number', 'type', 'stimulus', 'question',
+          'options', 'categoryLabels', 'statements', 'correctAnswer',
+          'explanation', 'cognitiveLevel', 'points', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'number', 'type', 'stimulus', 'question',
+          'options', 'categoryLabels', 'statements', 'correctAnswer',
+          'explanation', 'cognitiveLevel', 'points', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == itemId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.number is number && data.number >= 1 && data.number <= 500 &&
+        data.type is string && data.type.size() >= 1 && data.type.size() <= 32 &&
+        data.type in ['pilihan_ganda', 'pgk_mcma', 'pgk_kategori', 'isian', 'uraian'] &&
+        data.stimulus is string && data.stimulus.size() <= 4000 &&
+        data.question is string && data.question.size() <= 4000 &&
+        data.options is list && data.options.size() <= 6 &&
+        (data.options.size() == 0 || isValidQuestionOptionMap(data.options[0])) &&
+        data.categoryLabels is list && data.categoryLabels.size() <= 6 &&
+        (data.categoryLabels.size() == 0 || (data.categoryLabels[0] is string && data.categoryLabels[0].size() <= 100)) &&
+        data.statements is list && data.statements.size() <= 20 &&
+        (data.statements.size() == 0 || isValidQuestionStatementMap(data.statements[0])) &&
+        data.correctAnswer is string && data.correctAnswer.size() <= 1000 &&
+        data.explanation is string && data.explanation.size() <= 4000 &&
+        data.cognitiveLevel is string && data.cognitiveLevel.size() <= 32 &&
+        data.points is number && data.points >= 0 && data.points <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLiveQuestion(data, qId) {
+      return data.keys().hasAll([
+          'questionId', 'ownerId', 'subject', 'grade', 'number', 'type',
+          'stimulus', 'question', 'options', 'categoryLabels', 'statements',
+          'cognitiveLevel', 'points', 'isPublic', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'questionId', 'ownerId', 'primaryAdminEmail', 'sharedEmails', 'examId',
+          'subject', 'grade', 'number', 'type',
+          'stimulus', 'question', 'options', 'categoryLabels', 'statements',
+          'cognitiveLevel', 'points', 'isPublic', 'createdAt', 'updatedAt'
+        ]) &&
+        data.questionId is string && data.questionId == qId && isValidId(data.questionId) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        (!('examId' in data) || (data.examId is string && data.examId.size() <= 32)) &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 60 &&
+        data.number is number && data.number >= 1 && data.number <= 500 &&
+        data.type is string && data.type.size() >= 1 && data.type.size() <= 32 &&
+        data.type in ['pilihan_ganda', 'pgk_mcma', 'pgk_kategori', 'isian', 'uraian'] &&
+        data.stimulus is string && data.stimulus.size() <= 4000 &&
+        data.question is string && data.question.size() >= 1 && data.question.size() <= 4000 &&
+        data.options is list && data.options.size() <= 6 &&
+        (data.options.size() == 0 || isValidQuestionOptionMap(data.options[0])) &&
+        data.categoryLabels is list && data.categoryLabels.size() <= 6 &&
+        (data.categoryLabels.size() == 0 || (data.categoryLabels[0] is string && data.categoryLabels[0].size() <= 100)) &&
+        data.statements is list && data.statements.size() <= 20 &&
+        (data.statements.size() == 0 || isValidPublicQuestionStatementMap(data.statements[0])) &&
+        data.cognitiveLevel is string && data.cognitiveLevel.size() <= 32 &&
+        data.points is number && data.points >= 0 && data.points <= 1000 &&
+        data.isPublic is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidQuestionKeyRecord(data, qId) {
+      return data.keys().hasAll([
+          'questionId', 'ownerId', 'subject', 'grade', 'number', 'type',
+          'options', 'categoryLabels', 'statements',
+          'correctAnswer', 'explanation', 'cognitiveLevel', 'points',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'questionId', 'ownerId', 'primaryAdminEmail', 'sharedEmails', 'examId',
+          'subject', 'grade', 'number', 'type',
+          'options', 'categoryLabels', 'statements',
+          'correctAnswer', 'explanation', 'cognitiveLevel', 'points', 'keyVersion',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.questionId is string && data.questionId == qId && isValidId(data.questionId) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        (!('examId' in data) || (data.examId is string && data.examId.size() <= 32)) &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 60 &&
+        data.number is number && data.number >= 1 && data.number <= 500 &&
+        data.type is string && data.type.size() >= 1 && data.type.size() <= 32 &&
+        data.type in ['pilihan_ganda', 'pgk_mcma', 'pgk_kategori', 'isian', 'uraian'] &&
+        data.options is list && data.options.size() <= 6 &&
+        (data.options.size() == 0 || isValidQuestionOptionMap(data.options[0])) &&
+        data.categoryLabels is list && data.categoryLabels.size() <= 6 &&
+        (data.categoryLabels.size() == 0 || (data.categoryLabels[0] is string && data.categoryLabels[0].size() <= 100)) &&
+        data.statements is list && data.statements.size() <= 20 &&
+        (data.statements.size() == 0 || isValidQuestionStatementMap(data.statements[0])) &&
+        data.correctAnswer is string && data.correctAnswer.size() <= 1000 &&
+        data.explanation is string && data.explanation.size() <= 4000 &&
+        data.cognitiveLevel is string && data.cognitiveLevel.size() <= 32 &&
+        data.points is number && data.points >= 0 && data.points <= 1000 &&
+        (!('keyVersion' in data) || (data.keyVersion is number && data.keyVersion >= 0)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExam(data, examId) {
+      return data.keys().hasAll([
+          'token', 'ownerId', 'quizTitle', 'subject', 'grade',
+          'totalQuestions', 'durationMinutes', 'maxViolations',
+          'waitingRoomEnabled', 'isExamStarted', 'isActive', 'status',
+          'expiryDateTime', 'googleFormUrl', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'token', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'quizTitle', 'subject', 'grade',
+          'totalQuestions', 'durationMinutes', 'maxViolations',
+          'waitingRoomEnabled', 'isExamStarted', 'isActive', 'status',
+          'expiryDateTime', 'googleFormUrl',
+          'label', 'googleFormEditUrl', 'driveFolderUrl', 'finalScorePolicy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.token is string && data.token == examId && isValidTokenCode(data.token) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.quizTitle is string && data.quizTitle.size() >= 1 && data.quizTitle.size() <= 180 &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 60 &&
+        data.totalQuestions is number && data.totalQuestions >= 0 && data.totalQuestions <= 500 &&
+        data.durationMinutes is number && data.durationMinutes >= 0 && data.durationMinutes <= 600 &&
+        data.maxViolations is number && data.maxViolations >= 1 && data.maxViolations <= 50 &&
+        data.waitingRoomEnabled is bool &&
+        data.isExamStarted is bool &&
+        data.isActive is bool &&
+        data.status in ['scheduled', 'active', 'finished'] &&
+        data.expiryDateTime is string && data.expiryDateTime.size() <= 64 &&
+        data.googleFormUrl is string && data.googleFormUrl.size() <= 500 &&
+        (!('label' in data) || (data.label is string && data.label.size() <= 60)) &&
+        (!('googleFormEditUrl' in data) || (data.googleFormEditUrl is string && data.googleFormEditUrl.size() <= 500)) &&
+        (!('driveFolderUrl' in data) || (data.driveFolderUrl is string && data.driveFolderUrl.size() <= 500)) &&
+        (!('finalScorePolicy' in data) || (data.finalScorePolicy is string && data.finalScorePolicy in ['highest', 'latest', 'first'])) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExamPrivateMeta(data, docId) {
+      return docId == 'adminMeta' &&
+        data.keys().hasAll(['id', 'examId', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'examId', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'googleFormEditUrl', 'driveFolderUrl', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == docId &&
+        data.examId is string && isValidTokenCode(data.examId) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        (!('googleFormEditUrl' in data) || (data.googleFormEditUrl is string && data.googleFormEditUrl.size() <= 500)) &&
+        (!('driveFolderUrl' in data) || (data.driveFolderUrl is string && data.driveFolderUrl.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudentAnswer(data, aId) {
+      return data.keys().hasAll([
+          'answerId', 'uid', 'examId', 'studentCode', 'questionId',
+          'selectedAnswer', 'submittedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'answerId', 'uid', 'primaryAdminEmail', 'examId', 'studentCode',
+          'questionId', 'selectedAnswer', 'submittedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.answerId is string && data.answerId == aId && isValidId(data.answerId) &&
+        data.uid is string && isValidId(data.uid) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        data.examId is string && isValidTokenCode(data.examId) &&
+        data.studentCode is string && data.studentCode.size() >= 1 && data.studentCode.size() <= 40 &&
+        data.questionId is string && isValidId(data.questionId) &&
+        data.selectedAnswer is string && data.selectedAnswer.size() <= 1000 &&
+        data.submittedAt is timestamp &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLiveExamResult(data, resId) {
+      return data.keys().hasAll([
+          'resultId', 'uid', 'examId', 'studentCode', 'studentName', 'kelas',
+          'totalQuestions', 'correctCount', 'score', 'maxScore', 'percentage',
+          'statusKetuntasan', 'violations', 'gradedOnServer', 'gradingSignature',
+          'submittedAt', 'completedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'resultId', 'uid', 'primaryAdminEmail', 'sharedEmails', 'examId', 'studentCode', 'studentName', 'kelas',
+          'totalQuestions', 'correctCount', 'score', 'maxScore', 'percentage',
+          'statusKetuntasan', 'violations', 'gradedOnServer', 'gradingSignature',
+          'attemptNumber', 'attemptId', 'idempotencyKey', 'finalScorePolicy',
+          'submittedAt', 'completedAt', 'createdAt'
+        ]) &&
+        data.resultId is string && data.resultId == resId && isValidId(data.resultId) &&
+        data.uid is string && isValidId(data.uid) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.examId is string && isValidTokenCode(data.examId) &&
+        data.studentCode is string && data.studentCode.size() >= 1 && data.studentCode.size() <= 40 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120 &&
+        data.kelas is string && data.kelas.size() >= 1 && data.kelas.size() <= 50 &&
+        data.totalQuestions is number && data.totalQuestions >= 0 && data.totalQuestions <= 500 &&
+        data.correctCount is number && data.correctCount >= 0 && data.correctCount <= 500 &&
+        data.score is number && data.score >= 0 && data.score <= 10000 &&
+        data.maxScore is number && data.maxScore >= 1 && data.maxScore <= 10000 &&
+        data.percentage is number && data.percentage >= 0 && data.percentage <= 100 &&
+        data.statusKetuntasan in ['Tuntas', 'Belum Tuntas'] &&
+        data.violations is number && data.violations >= 0 && data.violations <= 1000 &&
+        data.gradedOnServer == true &&
+        data.gradingSignature is string && data.gradingSignature.size() >= 10 && data.gradingSignature.size() <= 256 &&
+        (!('attemptNumber' in data) || (data.attemptNumber is number && data.attemptNumber >= 1 && data.attemptNumber <= 1000)) &&
+        (!('attemptId' in data) || (data.attemptId is string && data.attemptId.size() <= 128)) &&
+        (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 128)) &&
+        (!('finalScorePolicy' in data) || (data.finalScorePolicy is string && data.finalScorePolicy in ['highest', 'latest', 'first'])) &&
+        data.submittedAt is string && data.submittedAt.size() <= 64 &&
+        data.completedAt is timestamp &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidExamResult(data, resultId) {
+      return data.keys().hasAll([
+          'id', 'examId', 'ownerId', 'studentName', 'nisn', 'kelas', 'token',
+          'score', 'maxScore', 'percentage', 'statusKetuntasan',
+          'violations', 'submittedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'resultId', 'examId', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'studentName', 'nisn', 'studentCode', 'kelas', 'token',
+          'totalQuestions', 'correctCount', 'score', 'maxScore', 'percentage', 'statusKetuntasan',
+          'violations', 'submittedAt',
+          'absen', 'email', 'formId', 'formTitle', 'submittedTimestamp',
+          'attemptNumber', 'attemptId', 'idempotencyKey', 'finalScorePolicy', 'isEffectiveResult',
+          'gradedOnServer', 'gradingSignature', 'uid', 'sourceCollection',
+          'createdAt', 'completedAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == resultId && isValidId(data.id) &&
+        (!('resultId' in data) || (data.resultId is string && data.resultId == resultId && isValidId(data.resultId))) &&
+        data.examId is string && isValidTokenCode(data.examId) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120 &&
+        data.nisn is string && data.nisn.size() >= 1 && data.nisn.size() <= 40 &&
+        (!('studentCode' in data) || (data.studentCode is string && data.studentCode.size() >= 1 && data.studentCode.size() <= 40)) &&
+        data.kelas is string && data.kelas.size() >= 1 && data.kelas.size() <= 50 &&
+        data.token is string && data.token == data.examId && isValidTokenCode(data.token) &&
+        (!('totalQuestions' in data) || (data.totalQuestions is number && data.totalQuestions >= 0 && data.totalQuestions <= 500)) &&
+        (!('correctCount' in data) || (data.correctCount is number && data.correctCount >= 0 && data.correctCount <= 500)) &&
+        data.score is number && data.score >= 0 && data.score <= 10000 &&
+        data.maxScore is number && data.maxScore >= 1 && data.maxScore <= 10000 &&
+        data.percentage is number && data.percentage >= 0 && data.percentage <= 100 &&
+        data.statusKetuntasan in ['Tuntas', 'Belum Tuntas'] &&
+        data.violations is number && data.violations >= 0 && data.violations <= 1000 &&
+        data.submittedAt is string && data.submittedAt.size() <= 64 &&
+        (!('absen' in data) || (data.absen is string && data.absen.size() <= 30)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+        (!('formId' in data) || (data.formId is string && data.formId.size() <= 160)) &&
+        (!('formTitle' in data) || (data.formTitle is string && data.formTitle.size() <= 180)) &&
+        (!('submittedTimestamp' in data) || (data.submittedTimestamp is number && data.submittedTimestamp >= 0)) &&
+        (!('attemptNumber' in data) || (data.attemptNumber is number && data.attemptNumber >= 1 && data.attemptNumber <= 1000)) &&
+        (!('attemptId' in data) || (data.attemptId is string && data.attemptId.size() <= 128)) &&
+        (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 128)) &&
+        (!('finalScorePolicy' in data) || (data.finalScorePolicy is string && data.finalScorePolicy in ['highest', 'latest', 'first'])) &&
+        (!('isEffectiveResult' in data) || data.isEffectiveResult is bool) &&
+        (!('gradedOnServer' in data) || data.gradedOnServer is bool) &&
+        (!('gradingSignature' in data) || (data.gradingSignature is string && data.gradingSignature.size() <= 256)) &&
+        (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+        (!('sourceCollection' in data) || (data.sourceCollection is string && data.sourceCollection.size() <= 64)) &&
+        (!('completedAt' in data) || data.completedAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data, logId) {
+      return data.keys().hasAll([
+          'id', 'actorUid', 'ownerId', 'action', 'targetCollection', 'targetId', 'details', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'actorUid', 'ownerId', 'primaryAdminEmail',
+          'action', 'targetCollection', 'targetId', 'details', 'createdAt'
+        ]) &&
+        data.id is string && data.id == logId && isValidId(data.id) &&
+        data.actorUid is string && isValidId(data.actorUid) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.targetCollection is string && data.targetCollection.size() >= 1 && data.targetCollection.size() <= 60 &&
+        data.targetId is string && data.targetId.size() <= 128 &&
+        data.details is string && data.details.size() <= 300 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWebAppSettings(data, settingId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'webAppUrl', 'guruName', 'shuffleQuestions',
+          'shuffleOptions', 'customCodeGs', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'webAppUrl', 'guruName', 'shuffleQuestions',
+          'shuffleOptions', 'customCodeGs', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == settingId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.webAppUrl is string && data.webAppUrl.size() <= 500 &&
+        data.guruName is string && data.guruName.size() >= 1 && data.guruName.size() <= 120 &&
+        data.shuffleQuestions is bool &&
+        data.shuffleOptions is bool &&
+        data.customCodeGs is string && data.customCodeGs.size() <= 120000 &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidManualGoogleForm(data, formId) {
+      return data.keys().hasAll(['id', 'ownerId', 'label', 'url', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'label', 'url', 'timeAgo', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == formId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 180 &&
+        data.url is string && data.url.size() >= 1 && data.url.size() <= 500 &&
+        (!('timeAgo' in data) || (data.timeAgo is string && data.timeAgo.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudentViolation(data, violationId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'studentId', 'studentName', 'nisn', 'kelas',
+          'timestamp', 'type', 'penaltySeconds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'studentId', 'studentName', 'nisn', 'kelas', 'token', 'roomTitle',
+          'isBlocked', 'timestamp', 'type', 'penaltySeconds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == violationId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.studentId is string && data.studentId.size() <= 128 &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120 &&
+        data.nisn is string && data.nisn.size() <= 40 &&
+        data.kelas is string && data.kelas.size() <= 50 &&
+        (!('token' in data) || (data.token is string && data.token.size() <= 32)) &&
+        (!('roomTitle' in data) || (data.roomTitle is string && data.roomTitle.size() <= 180)) &&
+        (!('isBlocked' in data) || data.isBlocked is bool) &&
+        data.timestamp is number && data.timestamp >= 0 &&
+        data.type is string && data.type.size() >= 1 && data.type.size() <= 80 &&
+        data.penaltySeconds is number && data.penaltySeconds >= 0 && data.penaltySeconds <= 86400 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRekapItemMeta(it) {
+      return it is map &&
+        it.keys().hasAll(['id', 'title', 'type', 'points']) &&
+        it.keys().hasOnly(['id', 'title', 'type', 'points', 'choices']) &&
+        it.id is string && it.id.size() >= 1 && it.id.size() <= 128 &&
+        it.title is string && it.title.size() <= 1000 &&
+        it.type is string && it.type.size() <= 60 &&
+        it.points is number && it.points >= 0 && it.points <= 1000 &&
+        (!('choices' in it) || (it.choices is list && it.choices.size() <= 20));
+    }
+
+    function isValidRekapFormMeta(data, metaId) {
+      return data.keys().hasAll(['id', 'ownerId', 'metaKey', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'metaKey', 'formId', 'editUrl', 'title', 'lastSyncedAt', 'maxScore',
+          'shuffleQuestions', 'shuffleOptions', 'items', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == metaId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.metaKey is string && data.metaKey.size() >= 1 && data.metaKey.size() <= 160 &&
+        (!('formId' in data) || (data.formId is string && data.formId.size() <= 160)) &&
+        (!('editUrl' in data) || (data.editUrl is string && data.editUrl.size() <= 500)) &&
+        (!('title' in data) || (data.title is string && data.title.size() <= 180)) &&
+        (!('lastSyncedAt' in data) || (data.lastSyncedAt is number && data.lastSyncedAt >= 0)) &&
+        (!('maxScore' in data) || (data.maxScore is number && data.maxScore >= 0 && data.maxScore <= 100000)) &&
+        (!('shuffleQuestions' in data) || data.shuffleQuestions is bool) &&
+        (!('shuffleOptions' in data) || data.shuffleOptions is bool) &&
+        (!('items' in data) || (data.items is list && data.items.size() <= 500 && (data.items.size() == 0 || isValidRekapItemMeta(data.items[0])))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherDirectoryRecord(data, teacherId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'email', 'role', 'status', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'primaryAdminEmail', 'sharedEmails',
+          'name', 'email', 'subject', 'school', 'role', 'status', 'isActive', 'source',
+          'tokenVersion', 'disabledAt', 'lastPasswordChangedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == teacherId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('primaryAdminEmail' in data) || (data.primaryAdminEmail is string && data.primaryAdminEmail.size() <= 160)) &&
+        (!('sharedEmails' in data) || isValidSharedEmailList(data.sharedEmails)) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        (!('subject' in data) || (data.subject is string && data.subject.size() <= 120)) &&
+        (!('school' in data) || (data.school is string && data.school.size() <= 160)) &&
+        data.role in ['Guru Mapel', 'Admin Sekolah', 'Pengawas'] &&
+        data.status in ['Aktif', 'Nonaktif'] &&
+        data.isActive is bool &&
+        (!('source' in data) || data.source in ['portal_daftar', 'pengaturan']) &&
+        (!('tokenVersion' in data) || (data.tokenVersion is number && data.tokenVersion >= 1 && data.tokenVersion <= 1000000)) &&
+        (!('disabledAt' in data) || (data.disabledAt is string && data.disabledAt.size() <= 64)) &&
+        (!('lastPasswordChangedAt' in data) || (data.lastPasswordChangedAt is string && data.lastPasswordChangedAt.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSchoolPreference(data, prefId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'dismissedLiveTokens', 'hiddenFormKeys', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'dismissedLiveTokens', 'hiddenFormKeys',
+          'utsSchedule', 'printMeta', 'autoArchiveConfig', 'driveBackupFolderUrl',
+          'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == prefId && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.dismissedLiveTokens is list && data.dismissedLiveTokens.size() <= 200 &&
+        (data.dismissedLiveTokens.size() == 0 || (data.dismissedLiveTokens[0] is string && data.dismissedLiveTokens[0].size() <= 32)) &&
+        data.hiddenFormKeys is list && data.hiddenFormKeys.size() <= 200 &&
+        (data.hiddenFormKeys.size() == 0 || (data.hiddenFormKeys[0] is string && data.hiddenFormKeys[0].size() <= 160)) &&
+        (!('utsSchedule' in data) || (data.utsSchedule is map && data.utsSchedule.keys().size() <= 10)) &&
+        (!('printMeta' in data) || (data.printMeta is map && data.printMeta.keys().size() <= 12)) &&
+        (!('autoArchiveConfig' in data) || (data.autoArchiveConfig is map && data.autoArchiveConfig.keys().size() <= 15)) &&
+        (!('driveBackupFolderUrl' in data) || (data.driveBackupFolderUrl is string && data.driveBackupFolderUrl.size() <= 500)) &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // System Settings & Single Primary Administrator Configuration
+    match /systemSettings/{settingId} {
+      allow get: if isValidId(settingId) && (
+        isPrimaryAdmin() ||
+        (
+          isVerifiedUser() &&
+          settingId == 'primary' &&
+          exists(/databases/$(database)/documents/systemMigrations/primaryTransfer) &&
+          get(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.status == 'pending' &&
+          get(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.targetUid == request.auth.uid &&
+          get(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.targetEmail == request.auth.token.email.lower()
+        )
+      );
+      allow list: if false;
+      allow create: if isPrimaryAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'primary' &&
+        isValidSystemSettings(incoming(), settingId) &&
+        incoming().primaryAdminEmail == request.auth.token.email.lower() &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (!('bootstrapCompletedAt' in incoming()) || incoming().bootstrapCompletedAt == request.time);
+      allow update: if isValidId(settingId) &&
+        settingId == 'primary' &&
+        isValidSystemSettings(incoming(), settingId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isPrimaryAdmin() &&
+            incoming().primaryAdminEmail == existing().primaryAdminEmail &&
+            (!('bootstrapCompleted' in existing()) || !existing().bootstrapCompleted || incoming().bootstrapCompleted == true) &&
+            (!('bootstrapCompletedAt' in existing()) || !('bootstrapCompletedAt' in incoming()) || incoming().bootstrapCompletedAt == existing().bootstrapCompletedAt) &&
+            (!('bootstrapCompletedAt' in incoming()) || ('bootstrapCompletedAt' in existing()) || incoming().bootstrapCompletedAt == request.time) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'allowlistEnabled', 'migrationApproved', 'bootstrapCompleted', 'bootstrapCompletedAt', 'schoolName', 'updatedByUid', 'updatedAt'
+            ])
+          ) ||
+          (
+            isVerifiedUser() &&
+            incoming().primaryAdminEmail == request.auth.token.email.lower() &&
+            incoming().allowlistEnabled == existing().allowlistEnabled &&
+            incoming().migrationApproved == existing().migrationApproved &&
+            incoming().schoolName == existing().schoolName &&
+            (!('bootstrapCompleted' in existing()) || incoming().bootstrapCompleted == existing().bootstrapCompleted) &&
+            (!('bootstrapCompletedAt' in existing()) || incoming().bootstrapCompletedAt == existing().bootstrapCompletedAt) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'primaryAdminEmail', 'updatedByUid', 'updatedAt'
+            ]) &&
+            exists(/databases/$(database)/documents/systemMigrations/primaryTransfer) &&
+            get(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.status == 'pending' &&
+            get(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.fromEmail == existing().primaryAdminEmail &&
+            get(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.targetEmail == request.auth.token.email.lower() &&
+            get(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.targetUid == request.auth.uid &&
+            existsAfter(/databases/$(database)/documents/systemMigrations/primaryTransfer) &&
+            getAfter(/databases/$(database)/documents/systemMigrations/primaryTransfer).data.status == 'completed'
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Dual-verified atomic Primary Admin transfer ticket
+    match /systemMigrations/{migrationId} {
+      allow get: if isValidId(migrationId) && migrationId == 'primaryTransfer' && (
+        isPrimaryAdmin() ||
+        (
+          isVerifiedUser() &&
+          existing().targetUid == request.auth.uid &&
+          existing().targetEmail == request.auth.token.email.lower()
+        )
+      );
+      allow list: if false;
+      allow create: if isPrimaryAdmin() &&
+        isValidId(migrationId) &&
+        migrationId == 'primaryTransfer' &&
+        isValidSystemMigrationTransfer(incoming(), migrationId) &&
+        incoming().status == 'pending' &&
+        incoming().fromEmail == request.auth.token.email.lower() &&
+        incoming().fromUid == request.auth.uid &&
+        incoming().targetEmail != incoming().fromEmail &&
+        incoming().initiatedAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(migrationId) &&
+        migrationId == 'primaryTransfer' &&
+        isValidSystemMigrationTransfer(incoming(), migrationId) &&
+        incoming().id == existing().id &&
+        incoming().initiatedAt == existing().initiatedAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isPrimaryAdmin() &&
+            incoming().status in ['pending', 'cancelled'] &&
+            incoming().fromEmail == request.auth.token.email.lower() &&
+            incoming().fromUid == request.auth.uid &&
+            incoming().targetEmail != incoming().fromEmail &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'id', 'status', 'fromEmail', 'fromUid', 'targetEmail', 'targetUid', 'updatedAt'
+            ])
+          ) ||
+          (
+            isVerifiedUser() &&
+            existing().status == 'pending' &&
+            incoming().status == 'completed' &&
+            existing().targetEmail == request.auth.token.email.lower() &&
+            existing().targetUid == request.auth.uid &&
+            incoming().fromEmail == existing().fromEmail &&
+            incoming().fromUid == existing().fromUid &&
+            incoming().targetEmail == existing().targetEmail &&
+            incoming().targetUid == existing().targetUid &&
+            incoming().completedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'completedAt', 'updatedAt'
+            ]) &&
+            existsAfter(/databases/$(database)/documents/systemSettings/primary) &&
+            getAfter(/databases/$(database)/documents/systemSettings/primary).data.primaryAdminEmail == request.auth.token.email.lower() &&
+            getAfter(/databases/$(database)/documents/systemSettings/primary).data.updatedByUid == request.auth.uid
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Write-once immutable bootstrap completion lock
+    match /systemBootstrap/{docId} {
+      allow get: if isValidId(docId) && docId == 'primary' && isPrimaryAdmin();
+      allow list: if false;
+      allow create: if isPrimaryAdmin() &&
+        isValidId(docId) &&
+        docId == 'primary' &&
+        !exists(/databases/$(database)/documents/systemBootstrap/primary) &&
+        isValidSystemBootstrap(incoming(), docId) &&
+        incoming().primaryAdminEmail == request.auth.token.email.lower() &&
+        incoming().adminUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().completedAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Web App (Code.gs) Configuration: readable by allowlisted teachers across devices, writable strictly by Primary Admin
+    match /webAppSettings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'primary' && isAllowlisted();
+      allow list: if false;
+      allow create: if isPrimaryAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'primary' &&
+        isValidWebAppSettings(incoming(), settingId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isPrimaryAdmin() &&
+        isValidId(settingId) &&
+        settingId == 'primary' &&
+        isValidWebAppSettings(incoming(), settingId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'webAppUrl', 'guruName', 'shuffleQuestions', 'shuffleOptions',
+          'customCodeGs', 'updatedByUid', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Google Sign-In Allowlist Registry (Managed strictly by Primary Admin)
+    match /allowedAccounts/{accountId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(accountId) &&
+        (accountId == emailAllowlistId() || isPrimaryAdmin());
+      allow list: if isVerifiedUser() && (
+        resource.data.addedByUid == request.auth.uid ||
+        resource.data.primaryAdminEmail == authEmailLower()
+      );
+      allow create: if isPrimaryAdmin() &&
+        isValidId(accountId) &&
+        isValidAllowedAccount(incoming(), accountId) &&
+        incoming().addedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isPrimaryAdmin() &&
+        isValidId(accountId) &&
+        isValidAllowedAccount(incoming(), accountId) &&
+        incoming().id == existing().id &&
+        incoming().email == existing().email &&
+        incoming().addedByUid == existing().addedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'role', 'isActive', 'primaryAdminEmail', 'updatedAt'
+        ]);
+      allow delete: if isPrimaryAdmin() && isValidId(accountId);
+    }
+
+    // User Profiles (Zero PII) + Owner-Isolated Private PII Subcollection
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isPrimaryAdmin());
+      allow list: if false;
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAllowlisted() &&
+        (
+          (incoming().role == 'Admin Utama' && isPrimaryAdmin()) ||
+          (
+            isAllowlistedNonPrimary() &&
+            incoming().role in ['Guru Mapel', 'Pengawas', 'Admin Sekolah'] &&
+            exists(allowlistAccountPath()) &&
+            get(allowlistAccountPath()).data.isActive == true &&
+            get(allowlistAccountPath()).data.role == incoming().role
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isOwner(userId) &&
+            isAllowlisted() &&
+            incoming().role == existing().role &&
+            incoming().isActive == existing().isActive &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+          )
+        );
+      allow delete: if isPrimaryAdmin() && isValidId(userId);
+
+      match /private/{docId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && docId == 'info' && (isOwner(userId) || isPrimaryAdmin());
+        allow list: if false;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == request.auth.uid &&
+          incoming().email == request.auth.token.email.lower() &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isAllowlisted();
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isPrimaryAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().email == request.auth.token.email.lower() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+            )
+          );
+        allow delete: if isPrimaryAdmin() && isValidId(userId) && isValidId(docId);
+      }
+    }
+
+    // Students Collection (Pengawas read-only; mutations by Teacher/Admin only)
+    match /students/{studentId} {
+      allow get: if isVerifiedUser() && isValidId(studentId) && (isPrimaryAdmin() || (isAllowlistedNonPrimary() && isSharedWithUser(resource.data)));
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(studentId) &&
+        isValidStudentRecord(request.resource.data, studentId) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        isTeacherOrAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(studentId) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time &&
+        isValidStudentRecord(request.resource.data, studentId) && (
+          isPrimaryAdmin() ||
+          (
+            isSharedWithUser(resource.data) &&
+            isTeacherOrAdminNonPrimary() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'name', 'nisn', 'kelas', 'ruang', 'sesi', 'status',
+              'absen', 'email', 'gender', 'accessCode', 'source', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(studentId) && (isPrimaryAdmin() || (isSharedWithUser(resource.data) && isTeacherOrAdminNonPrimary()));
+    }
+
+    // Live Shared Questions Collection (Public question body ONLY — answer keys & explanations forbidden; readable when isPublic == true)
+    match /questions/{questionId} {
+      allow get: if isValidId(questionId) && (
+        (isSignedIn() && resource.data.isPublic == true) ||
+        isPrimaryAdmin() ||
+        (isAllowlistedNonPrimary() && isSharedWithUser(resource.data))
+      );
+      allow list: if (isSignedIn() && resource.data.isPublic == true) || isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(questionId) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        isValidLiveQuestion(request.resource.data, questionId) &&
+        isTeacherOrAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(questionId) &&
+        request.resource.data.questionId == resource.data.questionId &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isSharedWithUser(resource.data) &&
+            isTeacherOrAdminNonPrimary() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'examId', 'subject', 'grade', 'number', 'type', 'stimulus',
+              'question', 'options', 'categoryLabels', 'statements',
+              'cognitiveLevel', 'points', 'isPublic', 'updatedAt'
+            ])
+          )
+        ) &&
+        isValidLiveQuestion(request.resource.data, questionId);
+      allow delete: if isVerifiedUser() && isValidId(questionId) && (isPrimaryAdmin() || (isSharedWithUser(resource.data) && isTeacherOrAdminNonPrimary()));
+    }
+
+    // Private Authoritative Question Answer Keys (Never readable/writable by anonymous students or Pengawas)
+    match /questionKeys/{questionId} {
+      allow get: if isVerifiedUser() && isValidId(questionId) && (
+        isPrimaryAdmin() ||
+        (isSharedWithUser(resource.data) && isTeacherOrAdminNonPrimary())
+      );
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(questionId) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        isValidQuestionKeyRecord(request.resource.data, questionId) &&
+        isTeacherOrAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(questionId) &&
+        request.resource.data.questionId == resource.data.questionId &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isSharedWithUser(resource.data) &&
+            isTeacherOrAdminNonPrimary() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'examId', 'subject', 'grade', 'number', 'type',
+              'options', 'categoryLabels', 'statements',
+              'correctAnswer', 'explanation', 'cognitiveLevel', 'points', 'keyVersion', 'updatedAt'
+            ])
+          )
+        ) &&
+        isValidQuestionKeyRecord(request.resource.data, questionId);
+      allow delete: if isVerifiedUser() && isValidId(questionId) && (isPrimaryAdmin() || (isSharedWithUser(resource.data) && isTeacherOrAdminNonPrimary()));
+    }
+
+    // Question Banks Collection + Full Question Items Subcollection (Strictly Teacher/Admin — Pengawas blocked)
+    match /questionBanks/{bankId} {
+      allow get: if isVerifiedUser() && isValidId(bankId) && (isPrimaryAdmin() || (isTeacherOrAdminNonPrimary() && isSharedWithUser(resource.data)));
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(bankId) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.status != 'archived' &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        isValidQuestionBank(request.resource.data, bankId) &&
+        isTeacherOrAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(bankId) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isSharedWithUser(resource.data) &&
+            isTeacherOrAdminNonPrimary() &&
+            resource.data.status != 'archived' && (
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'title', 'subject', 'grade', 'topic', 'questionCount', 'questions',
+                'googleFormUrl', 'googleFormEditUrl', 'driveFolderUrl', 'formId',
+                'batchCode', 'optionCount', 'updatedAt'
+              ]) ||
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          )
+        ) &&
+        isValidQuestionBank(request.resource.data, bankId);
+      allow delete: if isVerifiedUser() && isValidId(bankId) && (isPrimaryAdmin() || (isSharedWithUser(resource.data) && isTeacherOrAdminNonPrimary()));
+
+      match /items/{itemId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(bankId) &&
+          isValidId(itemId) && (
+            isPrimaryAdmin() ||
+            (
+              isTeacherOrAdminNonPrimary() && (
+                resource.data.ownerId == request.auth.uid ||
+                isSharedWithUser(resource.data) ||
+                isSharedWithUser(get(/databases/$(database)/documents/questionBanks/$(bankId)).data)
+              )
+            )
+          );
+        allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+        allow create: if isVerifiedUser() &&
+          isValidId(bankId) &&
+          isValidId(itemId) &&
+          request.resource.data.ownerId == request.auth.uid &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.updatedAt == request.time &&
+          isValidQuestionBankItem(request.resource.data, itemId) &&
+          isTeacherOrAdmin() &&
+          exists(/databases/$(database)/documents/questionBanks/$(bankId)) && (
+            isPrimaryAdmin() ||
+            isSharedWithUser(get(/databases/$(database)/documents/questionBanks/$(bankId)).data)
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(bankId) &&
+          isValidId(itemId) &&
+          request.resource.data.id == resource.data.id &&
+          request.resource.data.ownerId == resource.data.ownerId &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.updatedAt == request.time &&
+          exists(/databases/$(database)/documents/questionBanks/$(bankId)) && (
+            isPrimaryAdmin() ||
+            (
+              isTeacherOrAdminNonPrimary() &&
+              isSharedWithUser(get(/databases/$(database)/documents/questionBanks/$(bankId)).data) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'number', 'type', 'stimulus', 'question', 'options', 'categoryLabels',
+                'statements', 'correctAnswer', 'explanation', 'cognitiveLevel', 'points', 'updatedAt'
+              ])
+            )
+          ) &&
+          isValidQuestionBankItem(request.resource.data, itemId);
+        allow delete: if isVerifiedUser() &&
+          isValidId(bankId) &&
+          isValidId(itemId) && (
+            isPrimaryAdmin() ||
+            (
+              isTeacherOrAdminNonPrimary() &&
+              isSharedWithUser(get(/databases/$(database)/documents/questionBanks/$(bankId)).data)
+            )
+          );
+      }
+    }
+
+    // Exams Collection (Active exams readable by authenticated Anonymous & Google users; Pengawas limited to state toggles; Admin/Edit URLs isolated in private subcollection)
+    match /exams/{examId} {
+      allow get: if isValidId(examId) && (
+        (isSignedIn() && resource.data.isActive == true && resource.data.status != 'finished') ||
+        isPrimaryAdmin() ||
+        (isAllowlistedNonPrimary() && isSharedWithUser(resource.data))
+      );
+      allow list: if (
+        isSignedIn() &&
+        resource.data.isActive == true &&
+        (resource.data.status == 'active' || resource.data.status == 'scheduled')
+      ) || isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(examId) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.status != 'finished' &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        isValidExam(request.resource.data, examId) &&
+        isTeacherOrAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(examId) &&
+        request.resource.data.token == resource.data.token &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isSharedWithUser(resource.data) &&
+            resource.data.status != 'finished' &&
+            isAllowlistedNonPrimary() && (
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'waitingRoomEnabled', 'isExamStarted', 'isActive', 'updatedAt'
+              ]) ||
+              (
+                isTeacherAccountRole(get(allowlistAccountPath()).data) &&
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                  'quizTitle', 'subject', 'grade', 'totalQuestions', 'durationMinutes',
+                  'maxViolations', 'expiryDateTime', 'googleFormUrl', 'status',
+                  'waitingRoomEnabled', 'isExamStarted', 'isActive',
+                  'label', 'googleFormEditUrl', 'driveFolderUrl', 'finalScorePolicy', 'updatedAt'
+                ])
+              )
+            )
+          )
+        ) &&
+        isValidExam(request.resource.data, examId);
+      allow delete: if isVerifiedUser() && isValidId(examId) && (isPrimaryAdmin() || (isSharedWithUser(resource.data) && isTeacherOrAdminNonPrimary()));
+
+      match /private/{docId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(examId) &&
+          isValidId(docId) &&
+          docId == 'adminMeta' && (
+            isPrimaryAdmin() ||
+            (isTeacherOrAdminNonPrimary() && isSharedWithUser(existing()))
+          );
+        allow list: if false;
+        allow create: if isVerifiedUser() &&
+          isValidId(examId) &&
+          isValidId(docId) &&
+          isTeacherOrAdmin() &&
+          isValidExamPrivateMeta(incoming(), docId) &&
+          incoming().examId == examId &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(examId) &&
+          isValidId(docId) &&
+          isValidExamPrivateMeta(incoming(), docId) &&
+          incoming().id == existing().id &&
+          incoming().examId == existing().examId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isPrimaryAdmin() ||
+            (
+              isTeacherOrAdminNonPrimary() &&
+              isSharedWithUser(existing()) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'googleFormEditUrl', 'driveFolderUrl', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(examId) &&
+          isValidId(docId) &&
+          docId == 'adminMeta' && (
+            isPrimaryAdmin() ||
+            (isTeacherOrAdminNonPrimary() && isSharedWithUser(existing()))
+          );
+      }
+    }
+
+    // Student Answers Collection (Strict per-UID isolation + active exam lifecycle guard; deterministic ID ${uid}_${examId}_${questionId})
+    match /answers/{answerId} {
+      allow get: if isSignedIn() && isValidId(answerId) && (
+        existing().uid == request.auth.uid ||
+        isPrimaryAdmin() ||
+        (
+          isAllowlistedNonPrimary() && (
+            !exists(/databases/$(database)/documents/exams/$(existing().examId)) ||
+            isSharedWithUser(get(/databases/$(database)/documents/exams/$(existing().examId)).data)
+          )
+        )
+      );
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        (isVerifiedUser() && resource.data.primaryAdminEmail == authEmailLower())
+      );
+      allow create: if isSignedIn() &&
+        isValidId(answerId) &&
+        isValidStudentAnswer(incoming(), answerId) &&
+        incoming().uid == request.auth.uid &&
+        answerId == request.auth.uid + '_' + incoming().examId + '_' + incoming().questionId &&
+        isExamOpenForAnswers(incoming().examId) &&
+        incoming().submittedAt == request.time &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(answerId) &&
+        isValidStudentAnswer(incoming(), answerId) &&
+        existing().uid == request.auth.uid &&
+        incoming().answerId == existing().answerId &&
+        incoming().uid == existing().uid &&
+        incoming().examId == existing().examId &&
+        incoming().questionId == existing().questionId &&
+        incoming().createdAt == existing().createdAt &&
+        isExamOpenForAnswers(existing().examId) &&
+        incoming().submittedAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'studentCode', 'selectedAnswer', 'submittedAt', 'updatedAt'
+        ]);
+      allow delete: if isPrimaryAdmin() && isValidId(answerId);
+    }
+
+    // Server-Graded Live Scores Collection (Strict client write-deny: anonymous & client staff cannot create/update/delete)
+    match /scores/{scoreId} {
+      allow get: if isSignedIn() && isValidId(scoreId) && (
+        existing().uid == request.auth.uid ||
+        isPrimaryAdmin() ||
+        (isAllowlisted() && isSharedWithUser(existing()))
+      );
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        (isVerifiedUser() && (
+          resource.data.primaryAdminEmail == authEmailLower() ||
+          authEmailLower() in resource.data.sharedEmails
+        ))
+      );
+      allow create, update, delete: if false;
+    }
+
+    // Server-Graded Live Exam Results Collection (Strict client write-deny: anonymous & client staff cannot create/update/delete)
+    match /exam_results/{resultId} {
+      allow get: if isSignedIn() && isValidId(resultId) && (
+        existing().uid == request.auth.uid ||
+        isPrimaryAdmin() ||
+        (isAllowlisted() && isSharedWithUser(existing()))
+      );
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        (isVerifiedUser() && (
+          resource.data.primaryAdminEmail == authEmailLower() ||
+          authEmailLower() in resource.data.sharedEmails
+        ))
+      );
+      allow create, update, delete: if false;
+    }
+
+    // Canonical Primary Exam Results Collection:
+    // - Students can read/list ONLY their own results (`uid == request.auth.uid`)
+    // - Verified allowlisted staff can read/list scoped school results
+    // - Backend Firebase Admin SDK writes authoritative server-graded (`gradedOnServer: true`) results atomically
+    // - ANY browser client (including Primary Admin) is strictly forbidden from forging or mutating `gradedOnServer: true` records
+    match /examResults/{resultId} {
+      allow get: if isSignedIn() && isValidId(resultId) && (
+        ('uid' in existing() && existing().uid == request.auth.uid) ||
+        isPrimaryAdmin() ||
+        (isAllowlisted() && isSharedWithUser(existing()))
+      );
+      allow list: if isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isSharedWithUserForList(resource.data)
+      );
+      allow create: if isPrimaryAdmin() &&
+        isValidId(resultId) &&
+        isValidExamResult(incoming(), resultId) &&
+        (!('gradedOnServer' in incoming()) || incoming().gradedOnServer != true) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/exams/$(incoming().examId));
+      allow update: if isPrimaryAdmin() &&
+        isValidId(resultId) &&
+        isValidExamResult(incoming(), resultId) &&
+        (!('gradedOnServer' in existing()) || existing().gradedOnServer != true) &&
+        (!('gradedOnServer' in incoming()) || incoming().gradedOnServer != true) &&
+        incoming().id == existing().id &&
+        incoming().examId == existing().examId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isPrimaryAdmin() && isValidId(resultId);
+    }
+
+    // Backend-only atomic retake ledger, idempotency guard, & question-key cache version metadata (strictly Admin SDK only)
+    match /examResultLedgers/{ledgerId} {
+      allow read, write: if false;
+    }
+
+    match /examResultIdempotency/{idemId} {
+      allow read, write: if false;
+    }
+
+    match /questionKeyMeta/{metaId} {
+      allow read, write: if false;
+    }
+
+    // Immutable Activity Logs Collection
+    match /activityLogs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && (isPrimaryAdmin() || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(logId) &&
+        isValidActivityLog(incoming(), logId) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAllowlisted();
+      allow update: if false;
+      allow delete: if isPrimaryAdmin() && isValidId(logId);
+    }
+
+    // Manual Google Forms Collection (Strictly Teacher/Admin — Pengawas blocked)
+    match /manualForms/{formId} {
+      allow get: if isVerifiedUser() && isValidId(formId) && (isPrimaryAdmin() || (isTeacherOrAdminNonPrimary() && isSharedWithUser(existing())));
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(formId) &&
+        isValidManualGoogleForm(incoming(), formId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isTeacherOrAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(formId) &&
+        isValidManualGoogleForm(incoming(), formId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isTeacherOrAdmin() &&
+            isSharedWithUser(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['label', 'url', 'timeAgo', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(formId) && (isPrimaryAdmin() || (isTeacherOrAdmin() && isSharedWithUser(existing())));
+    }
+
+    // Student Anti-Cheat Violations Collection
+    match /violations/{violationId} {
+      allow get: if isVerifiedUser() && isValidId(violationId) && (isPrimaryAdmin() || (isAllowlisted() && isSharedWithUser(existing())));
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(violationId) &&
+        isValidStudentViolation(incoming(), violationId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAllowlisted();
+      allow update: if isVerifiedUser() &&
+        isValidId(violationId) &&
+        isValidStudentViolation(incoming(), violationId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isAllowlisted() &&
+            isSharedWithUser(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'studentName', 'nisn', 'kelas', 'token', 'roomTitle', 'isBlocked', 'timestamp', 'type', 'penaltySeconds', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(violationId) && (isPrimaryAdmin() || (isTeacherOrAdmin() && isSharedWithUser(existing())));
+    }
+
+    // RekapNilai Form Metadata & Item Analysis Definitions (Strictly Teacher/Admin — Pengawas blocked)
+    match /rekapMeta/{metaId} {
+      allow get: if isVerifiedUser() && isValidId(metaId) && (isPrimaryAdmin() || (isTeacherOrAdminNonPrimary() && isSharedWithUser(existing())));
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isVerifiedUser() &&
+        isValidId(metaId) &&
+        isValidRekapFormMeta(incoming(), metaId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isTeacherOrAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(metaId) &&
+        isValidRekapFormMeta(incoming(), metaId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isTeacherOrAdmin() &&
+            isSharedWithUser(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'metaKey', 'formId', 'editUrl', 'title', 'lastSyncedAt', 'maxScore',
+              'shuffleQuestions', 'shuffleOptions', 'items', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(metaId) && (isPrimaryAdmin() || (isTeacherOrAdmin() && isSharedWithUser(existing())));
+    }
+
+    // Teacher Directory Records (Non-secret metadata only; passwords never stored)
+    match /teacherAccounts/{teacherId} {
+      allow get: if isVerifiedUser() && isValidId(teacherId) && (isPrimaryAdmin() || (isAllowlisted() && isSharedWithUser(existing())));
+      allow list: if isVerifiedUser() && isSharedWithUserForList(resource.data);
+      allow create: if isPrimaryAdmin() &&
+        isValidId(teacherId) &&
+        isValidTeacherDirectoryRecord(incoming(), teacherId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isPrimaryAdmin() &&
+        isValidId(teacherId) &&
+        isValidTeacherDirectoryRecord(incoming(), teacherId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'email', 'subject', 'school', 'role', 'status', 'isActive', 'source',
+          'tokenVersion', 'disabledAt', 'lastPasswordChangedAt',
+          'primaryAdminEmail', 'sharedEmails', 'updatedAt'
+        ]);
+      allow delete: if isPrimaryAdmin() && isValidId(teacherId);
+    }
+
+    // School Operational & UI Preferences (Single doc: primary; Pengawas read-only)
+    match /schoolPreferences/{prefId} {
+      allow get: if isValidId(prefId) && prefId == 'primary' && isAllowlisted();
+      allow list: if false;
+      allow create: if isTeacherOrAdmin() &&
+        isValidId(prefId) &&
+        prefId == 'primary' &&
+        isValidSchoolPreference(incoming(), prefId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isTeacherOrAdmin() &&
+        isValidId(prefId) &&
+        prefId == 'primary' &&
+        isValidSchoolPreference(incoming(), prefId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'dismissedLiveTokens', 'hiddenFormKeys', 'utsSchedule', 'printMeta',
+          'autoArchiveConfig', 'driveBackupFolderUrl', 'updatedByUid', 'updatedAt'
+        ]);
+      allow delete: if isPrimaryAdmin() && isValidId(prefId);
+    }
+  }
+}
